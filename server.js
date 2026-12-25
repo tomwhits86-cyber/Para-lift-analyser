@@ -44,11 +44,13 @@ function safeEqual(a, b) {
 }
 
 const client = new Anthropic({ apiKey: API_KEY });
+// The AI model is a setting, so it can be changed in Railway without a code change.
+const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6';
 
 // Database pool
 const pool = new Pool({
   connectionString: DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
+  ssl: process.env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false }
 });
 
 // Initialise database tables
@@ -85,6 +87,15 @@ async function initDB() {
       event_id VARCHAR(255) PRIMARY KEY,
       created_at TIMESTAMP DEFAULT NOW()
     );
+  `);
+  // Saved results: the full report, plus fingerprints of the video and the inputs
+  await pool.query(`
+    ALTER TABLE analyses ADD COLUMN IF NOT EXISTS result JSONB;
+    ALTER TABLE analyses ADD COLUMN IF NOT EXISTS video_hash VARCHAR(64);
+    ALTER TABLE analyses ADD COLUMN IF NOT EXISTS inputs_hash VARCHAR(64);
+    ALTER TABLE analyses ADD COLUMN IF NOT EXISTS model VARCHAR(100);
+    CREATE INDEX IF NOT EXISTS analyses_user_video_idx ON analyses (user_id, video_hash, inputs_hash);
+    DELETE FROM sessions WHERE expires_at < NOW();
   `);
   console.log('Database tables initialised');
 }
@@ -359,18 +370,20 @@ function extractSurveyFrames(videoPath, count) {
   });
 }
 
-async function extractFramesInWindow(videoPath, windowStart, windowEnd, frameCount) {
+async function extractFramesInWindow(videoPath, windowStart, windowEnd, frameCount, videoDuration) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rl-frames-'));
   try {
-    return await extractFramesInDir(tmpDir, videoPath, windowStart, windowEnd, frameCount);
+    return await extractFramesInDir(tmpDir, videoPath, windowStart, windowEnd, frameCount, videoDuration);
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch(e) {}
   }
 }
 
-async function extractFramesInDir(tmpDir, videoPath, windowStart, windowEnd, frameCount) {
+async function extractFramesInDir(tmpDir, videoPath, windowStart, windowEnd, frameCount, videoDuration) {
   const safeStart = Math.max(0, windowStart - 0.1);
-  const safeEnd = windowEnd + 0.3;
+  // Never ask for a frame past the end of the video: those frames used to be dropped silently
+  const lastFrameTime = Number.isFinite(videoDuration) ? Math.max(0, videoDuration - 0.1) : Infinity;
+  const safeEnd = Math.min(windowEnd + 0.3, lastFrameTime);
   const windowDuration = safeEnd - safeStart;
   const timestamps = [];
   for (let i = 0; i < frameCount; i++) {
@@ -420,7 +433,7 @@ async function detectLiftBoundaries(surveyFrames, duration) {
     content.push({ type: 'text', text: 'Frame ' + (i + 1) + ':' });
     content.push({ type: 'image', source: { type: 'base64', media_type: frame.mediaType, data: frame.base64 } });
   });
-  const response = await client.messages.create({ model: 'claude-sonnet-4-6', max_tokens: 500, temperature: 0, messages: [{ role: 'user', content }] });
+  const response = await client.messages.create({ model: MODEL, max_tokens: 500, temperature: 0, messages: [{ role: 'user', content }] });
   const text = response.content[0].text;
   const match = text.match(/\{[\s\S]*\}/);
   if (!match) throw new Error('Could not detect lift boundaries');
@@ -621,7 +634,7 @@ Respond ONLY with valid JSON:
   });
 
   const response = await client.messages.create({
-    model: 'claude-sonnet-4-6',
+    model: MODEL,
     max_tokens: 2500,
     temperature: 0,
     system: systemPrompt,
@@ -634,9 +647,44 @@ Respond ONLY with valid JSON:
   return JSON.parse(match[0]);
 }
 
-app.get('/health', function(req, res) {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+// Health check for uptime monitoring: reports a problem if the database is unreachable
+app.get('/health', async function(req, res) {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  } catch(err) {
+    console.error('Health check: database unreachable:', err.message);
+    res.status(503).json({ status: 'degraded', timestamp: new Date().toISOString() });
+  }
 });
+
+// Fingerprint of a file's contents: the same video always gives the same value
+function hashFile(filePath) {
+  return new Promise(function(resolve, reject) {
+    const h = crypto.createHash('sha256');
+    fs.createReadStream(filePath).on('data', function(d) { h.update(d); }).on('end', function() { resolve(h.digest('hex')); }).on('error', reject);
+  });
+}
+
+// The whole analysis for one video file. Used by the website and by tools/validate.js.
+async function runPipeline(videoPath, meta) {
+  const duration = await getVideoDuration(videoPath);
+  const surveyCount = Math.min(12, Math.max(6, Math.floor(duration * 1.5)));
+  const surveyFrames = await extractSurveyFrames(videoPath, surveyCount);
+  const boundaries = await detectLiftBoundaries(surveyFrames, duration);
+
+  const windowStart = Math.max(0, boundaries.liftStart);
+  const windowEnd = Math.min(duration, boundaries.liftEnd + 0.5);
+  const targetedFrames = await extractFramesInWindow(videoPath, windowStart, windowEnd, 12, duration);
+  if (targetedFrames.length === 0) return { analysis: null, duration, boundaries, framesAnalyzed: 0 };
+
+  const labels = buildFrameLabels(targetedFrames.length, boundaries);
+  const labelledFrames = targetedFrames.map(function(frame, i) {
+    return { ...frame, label: labels[i] || ('Frame ' + (i+1)) };
+  });
+  const analysis = await analyzeFrames(labelledFrames, meta.athlete, meta.sessionType, meta.weightClass, meta.bodyweight, meta.load, meta.coachNotes, meta.angle, boundaries, meta.plateCalibrated);
+  return { analysis, duration, boundaries, framesAnalyzed: labelledFrames.length };
+}
 
 // Accept the upload, turning upload problems into clear messages
 function handleUpload(req, res, next) {
@@ -673,6 +721,29 @@ app.post('/api/analyze', analyzeLimiter, requireAuth, handleUpload, async functi
     const angle = field(req.body.angle, 'Side-on', 100);
     const plateCalibrated = req.body.plateCalibrated === 'true';
 
+    const meta = { athlete, sessionType, weightClass, bodyweight, load, coachNotes, angle, plateCalibrated };
+
+    // Same video + same details = same answer. If this user has already analysed this exact
+    // file with these exact details, return the saved report and do not charge again.
+    const videoHash = await hashFile(req.file.path);
+    const inputsHash = crypto.createHash('sha256').update(JSON.stringify([MODEL, meta])).digest('hex');
+    try {
+      const prior = await pool.query(
+        'SELECT id, result FROM analyses WHERE user_id = $1 AND video_hash = $2 AND inputs_hash = $3 AND result IS NOT NULL ORDER BY id DESC LIMIT 1',
+        [req.user.id, videoHash, inputsHash]
+      );
+      if (prior.rows.length > 0) {
+        removeUpload();
+        const saved = prior.rows[0].result;
+        const bal = await pool.query('SELECT credits FROM users WHERE id = $1', [req.user.id]);
+        return res.json({
+          success: true,
+          data: saved.data,
+          metadata: Object.assign({}, saved.metadata, { analysisId: prior.rows[0].id, cached: true, remainingCredits: bal.rows[0]?.credits || 0 })
+        });
+      }
+    } catch(cacheErr) { console.error('Saved-result lookup failed:', cacheErr); }
+
     // Take one credit in a single step that only succeeds if a credit exists.
     // Two uploads at the same moment can no longer both spend the last credit.
     const charge = await pool.query('UPDATE users SET credits = credits - 1 WHERE id = $1 AND credits >= 1 RETURNING credits', [req.user.id]);
@@ -684,39 +755,36 @@ app.post('/api/analyze', analyzeLimiter, requireAuth, handleUpload, async functi
 
     console.log('Analysing for user ' + req.user.id + ' - credits left: ' + charge.rows[0].credits);
 
-    const duration = await getVideoDuration(req.file.path);
-    const surveyCount = Math.min(12, Math.max(6, Math.floor(duration * 1.5)));
-    const surveyFrames = await extractSurveyFrames(req.file.path, surveyCount);
-    const boundaries = await detectLiftBoundaries(surveyFrames, duration);
-    
-    const windowStart = Math.max(0, boundaries.liftStart);
-    const windowEnd = Math.min(duration, boundaries.liftEnd + 0.5);
-    const targetedFrames = await extractFramesInWindow(req.file.path, windowStart, windowEnd, 12);
-
+    const run = await runPipeline(req.file.path, meta);
     removeUpload();
 
-    if (targetedFrames.length === 0) {
+    if (!run.analysis) {
       await refund();
       return res.status(400).json({ error: 'Could not extract frames from video. Your credit has been refunded.' });
     }
-
-    const labels = buildFrameLabels(targetedFrames.length, boundaries);
-    const labelledFrames = targetedFrames.map(function(frame, i) {
-      return { ...frame, label: labels[i] || ('Frame ' + (i+1)) };
-    });
-
-    const analysis = await analyzeFrames(labelledFrames, athlete, sessionType, weightClass, bodyweight, load, coachNotes, angle, boundaries, plateCalibrated);
+    const analysis = run.analysis;
 
     // The analysis succeeded: the credit is spent from here on, whatever happens below
     charged = false;
 
-    // Log analysis (a logging failure must not cost the user their result)
+    const metadata = {
+      framesAnalyzed: run.framesAnalyzed,
+      videoDuration: run.duration,
+      boundaries: run.boundaries,
+      plateCalibrated,
+      timestamp: new Date().toISOString()
+    };
+
+    // Save the full report (a saving failure must not cost the user their result)
+    let analysisId = null;
     try {
-      await pool.query(
-        'INSERT INTO analyses (user_id, athlete, load, angle, verdict, overall_score) VALUES ($1, $2, $3, $4, $5, $6)',
-        [req.user.id, athlete, load, angle, String(analysis.verdict || '').slice(0, 50), Number.isFinite(analysis.overall_score) ? Math.round(analysis.overall_score) : null]
+      const savedRow = await pool.query(
+        'INSERT INTO analyses (user_id, athlete, load, angle, verdict, overall_score, result, video_hash, inputs_hash, model) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id',
+        [req.user.id, athlete, load, angle, String(analysis.verdict || '').slice(0, 50), Number.isFinite(analysis.overall_score) ? Math.round(analysis.overall_score) : null,
+         JSON.stringify({ data: analysis, metadata: metadata, inputs: meta }), videoHash, inputsHash, MODEL]
       );
-    } catch(logErr) { console.error('Analysis log failed:', logErr); }
+      analysisId = savedRow.rows[0].id;
+    } catch(logErr) { console.error('Analysis save failed:', logErr); }
 
     // Get updated credit balance
     const creditResult = await pool.query('SELECT credits FROM users WHERE id = $1', [req.user.id]);
@@ -725,14 +793,7 @@ app.post('/api/analyze', analyzeLimiter, requireAuth, handleUpload, async functi
     res.json({
       success: true,
       data: analysis,
-      metadata: {
-        framesAnalyzed: labelledFrames.length,
-        videoDuration: duration,
-        boundaries,
-        plateCalibrated,
-        remainingCredits,
-        timestamp: new Date().toISOString()
-      }
+      metadata: Object.assign({}, metadata, { analysisId, cached: false, remainingCredits })
     });
 
   } catch(err) {
@@ -742,6 +803,38 @@ app.post('/api/analyze', analyzeLimiter, requireAuth, handleUpload, async functi
     // Internal details stay in the server log, not in the browser
     res.status(500).json({ error: 'Analysis failed. Your credit has been refunded. Please try again.' });
   }
+});
+
+// HISTORY — a user's own saved reports
+app.get('/api/analyses', requireAuth, async function(req, res) {
+  try {
+    const rows = await pool.query(
+      'SELECT id, athlete, load, angle, verdict, overall_score, created_at, (result IS NOT NULL) AS has_report FROM analyses WHERE user_id = $1 ORDER BY id DESC LIMIT 100',
+      [req.user.id]
+    );
+    res.json({ analyses: rows.rows });
+  } catch(err) { console.error('History list failed:', err); res.status(500).json({ error: 'Could not load history' }); }
+});
+
+app.get('/api/analyses/:id', requireAuth, async function(req, res) {
+  if (!/^\d{1,9}$/.test(req.params.id)) return res.status(404).json({ error: 'Not found' });
+  try {
+    const rows = await pool.query(
+      'SELECT id, athlete, load, angle, verdict, overall_score, created_at, result FROM analyses WHERE id = $1 AND user_id = $2',
+      [parseInt(req.params.id, 10), req.user.id]
+    );
+    if (rows.rows.length === 0) return res.status(404).json({ error: 'Not found' });
+    res.json({ analysis: rows.rows[0] });
+  } catch(err) { console.error('History read failed:', err); res.status(500).json({ error: 'Could not load report' }); }
+});
+
+app.delete('/api/analyses/:id', requireAuth, async function(req, res) {
+  if (!/^\d{1,9}$/.test(req.params.id)) return res.status(404).json({ error: 'Not found' });
+  try {
+    const out = await pool.query('DELETE FROM analyses WHERE id = $1 AND user_id = $2', [parseInt(req.params.id, 10), req.user.id]);
+    if (out.rowCount === 0) return res.status(404).json({ error: 'Not found' });
+    res.json({ success: true });
+  } catch(err) { console.error('History delete failed:', err); res.status(500).json({ error: 'Could not delete report' }); }
 });
 
 // Anything unexpected: log it, show nothing internal
@@ -757,4 +850,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app, pool, initDB, extractSurveyFrames, extractFramesInWindow };
+module.exports = { app, pool, initDB, client, MODEL, runPipeline, extractSurveyFrames, extractFramesInWindow };

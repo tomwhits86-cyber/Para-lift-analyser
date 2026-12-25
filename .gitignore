@@ -3,3 +3,7 @@ node_modules/
 .env.*
 *.log
 .DS_Store
+validation-results/
+videos/
+*.mp4
+*.mov
